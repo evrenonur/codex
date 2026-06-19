@@ -8,9 +8,17 @@ use crate::shell_detect::detect_shell_type;
 
 const POWERSHELL_FLAGS: &[&str] = &["-nologo", "-noprofile", "-command", "-c"];
 
-/// Prefixed command for powershell shell calls to request UTF-8 console output.
-pub const UTF8_OUTPUT_PREFIX: &str =
-    "try { [Console]::OutputEncoding=[System.Text.Encoding]::UTF8 } catch {}\n";
+/// Prefixed command for PowerShell shell calls to make text I/O deterministic as UTF-8.
+pub const UTF8_OUTPUT_PREFIX: &str = "try {
+    if ($env:OS -eq 'Windows_NT') { chcp.com 65001 > $null }
+    $utf8NoBom = New-Object System.Text.UTF8Encoding $false
+    [Console]::InputEncoding = $utf8NoBom
+    [Console]::OutputEncoding = $utf8NoBom
+    $OutputEncoding = $utf8NoBom
+    $PSDefaultParameterValues['Get-Content:Encoding'] = 'UTF8'
+    $PSDefaultParameterValues['Select-String:Encoding'] = 'UTF8'
+} catch {}
+";
 
 pub fn prefix_powershell_script_with_utf8(command: &[String]) -> Vec<String> {
     let Some((_, script)) = extract_powershell_command(command) else {
@@ -157,6 +165,8 @@ mod tests {
     #[cfg(windows)]
     use super::parse_powershell_command_into_plain_commands;
     use super::prefix_powershell_script_with_utf8;
+    #[cfg(windows)]
+    use super::try_find_powershell_executable_blocking;
 
     #[test]
     fn extracts_basic_powershell_command() {
@@ -234,6 +244,49 @@ mod tests {
         ];
 
         assert_eq!(prefix_powershell_script_with_utf8(&cmd), cmd);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn utf8_prefix_reads_bomless_utf8_files() {
+        let Some(powershell) = try_find_powershell_executable_blocking() else {
+            return;
+        };
+
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let path = temp_dir.path().join("utf8.md");
+        let expected = "Hızlı Geçiş Sistemi — doğru çğışöü";
+        std::fs::write(&path, format!("{expected}\n")).expect("write utf8 fixture");
+
+        let quoted_path = path.to_string_lossy().replace('\'', "''");
+        let script = format!(
+            "Get-Content -LiteralPath '{quoted_path}'; Select-String -LiteralPath '{quoted_path}' -Pattern 'Geçiş' | ForEach-Object {{ $_.Line }}"
+        );
+        let command = prefix_powershell_script_with_utf8(&[
+            powershell.as_path().to_string_lossy().to_string(),
+            "-NoLogo".to_string(),
+            "-NoProfile".to_string(),
+            "-Command".to_string(),
+            script,
+        ]);
+
+        let output = std::process::Command::new(&command[0])
+            .args(&command[1..])
+            .output()
+            .expect("run powershell");
+
+        assert!(
+            output.status.success(),
+            "stderr={}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8(output.stdout).expect("stdout is utf8");
+        let lines = stdout
+            .lines()
+            .filter(|line| !line.is_empty())
+            .collect::<Vec<_>>();
+
+        assert_eq!(lines, vec![expected, expected]);
     }
 
     #[cfg(windows)]
