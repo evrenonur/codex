@@ -7,6 +7,7 @@ use std::fs::File;
 use std::fs::FileTimes;
 use std::io::Write;
 use std::path::Path;
+use std::time::Instant;
 
 use chrono::TimeZone;
 use pretty_assertions::assert_eq;
@@ -37,6 +38,7 @@ use codex_protocol::protocol::RolloutLine;
 use codex_protocol::protocol::SessionMeta;
 use codex_protocol::protocol::SessionMetaLine;
 use codex_protocol::protocol::SessionSource;
+use codex_protocol::protocol::SubAgentSource;
 use codex_protocol::protocol::ThreadGoal;
 use codex_protocol::protocol::ThreadGoalStatus;
 use codex_protocol::protocol::ThreadGoalUpdatedEvent;
@@ -519,6 +521,223 @@ fn write_session_file_with_meta_payload(
     file.set_times(times)?;
 
     Ok(())
+}
+
+fn write_thread_list_benchmark_fixture(home: &Path) {
+    let timestamp = "2025-01-01T12-00-00";
+    for index in 0..5_000_u128 {
+        write_session_file(
+            home,
+            timestamp,
+            Uuid::from_u128(10_000 + index),
+            /*num_records*/ 0,
+            Some(SessionSource::SubAgent(SubAgentSource::Review)),
+        )
+        .unwrap();
+    }
+    for index in 0..100_u128 {
+        write_session_file(
+            home,
+            timestamp,
+            Uuid::from_u128(index + 1),
+            /*num_records*/ 0,
+            Some(SessionSource::Cli),
+        )
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn thread_list_filters_source_before_reading_summary() {
+    let temp = TempDir::new().unwrap();
+    write_session_file(
+        temp.path(),
+        "2025-01-01T12-00-00",
+        Uuid::from_u128(9_001),
+        /*num_records*/ 3,
+        Some(SessionSource::SubAgent(SubAgentSource::Review)),
+    )
+    .unwrap();
+
+    let (result, work) = crate::list_work::record_thread_list_work(get_threads(
+        temp.path(),
+        /*page_size*/ 50,
+        /*cursor*/ None,
+        ThreadSortKey::UpdatedAt,
+        INTERACTIVE_SESSION_SOURCES.as_slice(),
+        /*model_providers*/ None,
+        /*cwd_filters*/ None,
+        TEST_PROVIDER,
+    ))
+    .await;
+
+    assert_eq!(result.unwrap().items, Vec::new());
+    assert_eq!(work.session_meta_records, 1);
+    assert_eq!(work.full_head_summaries, 0);
+}
+
+#[tokio::test]
+async fn thread_list_skips_metadata_pre_read_without_metadata_filters() {
+    let temp = TempDir::new().unwrap();
+    write_session_file(
+        temp.path(),
+        "2025-01-01T12-00-00",
+        Uuid::from_u128(9_001),
+        /*num_records*/ 3,
+        Some(SessionSource::Cli),
+    )
+    .unwrap();
+
+    let (result, work) = crate::list_work::record_thread_list_work(get_threads(
+        temp.path(),
+        /*page_size*/ 50,
+        /*cursor*/ None,
+        ThreadSortKey::UpdatedAt,
+        &[],
+        /*model_providers*/ None,
+        /*cwd_filters*/ None,
+        TEST_PROVIDER,
+    ))
+    .await;
+
+    assert_eq!(result.unwrap().items.len(), 1);
+    assert_eq!(work.session_meta_records, 0);
+    assert_eq!(work.full_head_summaries, 1);
+}
+
+#[tokio::test]
+async fn created_at_thread_list_stops_after_first_matching_batch() {
+    let temp = TempDir::new().unwrap();
+    for index in 0..500_u128 {
+        write_session_file(
+            temp.path(),
+            "2025-01-01T12-00-00",
+            Uuid::from_u128(10_000 + index),
+            /*num_records*/ 0,
+            Some(SessionSource::SubAgent(SubAgentSource::Review)),
+        )
+        .unwrap();
+    }
+    for index in 0..100_u128 {
+        write_session_file(
+            temp.path(),
+            "2025-01-02T12-00-00",
+            Uuid::from_u128(index + 1),
+            /*num_records*/ 0,
+            Some(SessionSource::Cli),
+        )
+        .unwrap();
+    }
+
+    let (result, work) = crate::list_work::record_thread_list_work(get_threads(
+        temp.path(),
+        /*page_size*/ 50,
+        /*cursor*/ None,
+        ThreadSortKey::CreatedAt,
+        INTERACTIVE_SESSION_SOURCES.as_slice(),
+        /*model_providers*/ None,
+        /*cwd_filters*/ None,
+        TEST_PROVIDER,
+    ))
+    .await;
+    let page = result.unwrap();
+    let thread_ids = page
+        .items
+        .iter()
+        .map(|item| item.thread_id)
+        .collect::<Vec<_>>();
+    let expected_thread_ids = (51_u128..=100)
+        .rev()
+        .map(|id| Some(thread_id_from_uuid(Uuid::from_u128(id))))
+        .collect::<Vec<_>>();
+
+    assert_eq!(thread_ids, expected_thread_ids);
+    assert_eq!(page.num_scanned_files, 51);
+    assert_eq!(work.session_meta_records, page.num_scanned_files);
+    assert_eq!(work.full_head_summaries, page.num_scanned_files);
+}
+
+#[tokio::test]
+async fn thread_list_bounds_summary_work_for_rejected_sources() {
+    let temp = TempDir::new().unwrap();
+    write_thread_list_benchmark_fixture(temp.path());
+
+    for sort_key in [ThreadSortKey::CreatedAt, ThreadSortKey::UpdatedAt] {
+        let (result, work) = crate::list_work::record_thread_list_work(get_threads(
+            temp.path(),
+            /*page_size*/ 50,
+            /*cursor*/ None,
+            sort_key,
+            INTERACTIVE_SESSION_SOURCES.as_slice(),
+            /*model_providers*/ None,
+            /*cwd_filters*/ None,
+            TEST_PROVIDER,
+        ))
+        .await;
+        let page = result.unwrap();
+        let thread_ids = page
+            .items
+            .iter()
+            .map(|item| item.thread_id)
+            .collect::<Vec<_>>();
+        let expected_thread_ids = (51_u128..=100)
+            .rev()
+            .map(|id| Some(thread_id_from_uuid(Uuid::from_u128(id))))
+            .collect::<Vec<_>>();
+
+        assert_eq!(thread_ids, expected_thread_ids);
+        let (expected_meta_records, expected_summaries) = match sort_key {
+            ThreadSortKey::CreatedAt => (5_051, 51),
+            ThreadSortKey::UpdatedAt => (5_056, 56),
+            ThreadSortKey::RecencyAt => unreachable!(),
+        };
+        assert_eq!(work.session_meta_records, expected_meta_records);
+        assert_eq!(work.full_head_summaries, expected_summaries);
+    }
+}
+
+#[tokio::test]
+#[ignore = "release benchmark"]
+async fn thread_list_benchmark_5_100_rollouts() {
+    let temp = TempDir::new().unwrap();
+    write_thread_list_benchmark_fixture(temp.path());
+
+    for sort_key in [ThreadSortKey::CreatedAt, ThreadSortKey::UpdatedAt] {
+        let mut durations = Vec::with_capacity(20);
+        let mut last_work = None;
+        for _ in 0..20 {
+            let started = Instant::now();
+            let (result, work) = crate::list_work::record_thread_list_work(get_threads(
+                temp.path(),
+                /*page_size*/ 50,
+                /*cursor*/ None,
+                sort_key,
+                INTERACTIVE_SESSION_SOURCES.as_slice(),
+                /*model_providers*/ None,
+                /*cwd_filters*/ None,
+                TEST_PROVIDER,
+            ))
+            .await;
+            assert_eq!(result.unwrap().items.len(), 50);
+            durations.push(started.elapsed());
+            last_work = Some(work);
+        }
+        durations.sort_unstable();
+        let p50 = durations[durations.len() / 2];
+        let p95 = durations[durations.len() * 95 / 100];
+        let max = *durations.last().unwrap();
+        let last_work = last_work.unwrap();
+        eprintln!(
+            "5,100-rollout {sort_key:?} benchmark: p50={p50:?} p95={p95:?} max={max:?} work={last_work:?}"
+        );
+        let (expected_meta_records, expected_summaries) = match sort_key {
+            ThreadSortKey::CreatedAt => (5_051, 51),
+            ThreadSortKey::UpdatedAt => (5_056, 56),
+            ThreadSortKey::RecencyAt => unreachable!(),
+        };
+        assert_eq!(last_work.session_meta_records, expected_meta_records);
+        assert_eq!(last_work.full_head_summaries, expected_summaries);
+    }
 }
 
 #[tokio::test]
